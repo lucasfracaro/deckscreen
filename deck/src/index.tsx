@@ -173,13 +173,31 @@ function describeLayout(l: LayoutState): { text: string; color?: string } | null
   }
 }
 
-async function launchShortcut(appId: number, launchOptions: string): Promise<boolean> {
-  SteamClient.Apps.SetAppLaunchOptions(appId, launchOptions);
-  await waitDetails(appId, (d) => d.strLaunchOptions === launchOptions);
+/** Set the shortcut's launch options and wait until Steam reports exactly those (up to 2 tries). */
+async function setLaunchOptions(appId: number, launchOptions: string): Promise<boolean> {
+  for (let attempt = 0; attempt < 2; attempt++) {
+    SteamClient.Apps.SetAppLaunchOptions(appId, launchOptions);
+    if (await waitDetails(appId, (d) => d.strLaunchOptions === launchOptions, 2500 * (attempt + 1))) return true;
+  }
+  return false;
+}
+
+type LaunchResult = "ok" | "options_unconfirmed" | "missing_game_id";
+const LAUNCH_ERRORS: Record<string, string> = {
+  options_unconfirmed: "A Steam não confirmou as opções do atalho DeckScreen, então não abri o Moonlight (ele podia ir para o PC errado ou repetir o pareamento). Tente de novo.",
+  missing_game_id: "A Steam não deu o ID do atalho DeckScreen e o Moonlight não abriu. Reinicie a Steam e tente de novo.",
+};
+
+/**
+ * Start the shortcut only after Steam confirms the options it will use: RunGame with stale
+ * options would open the previous PC, or the pairing command again.
+ */
+async function launchShortcut(appId: number, launchOptions: string): Promise<LaunchResult> {
+  if (!(await setLaunchOptions(appId, launchOptions))) return "options_unconfirmed";
   const gameId = overview(appId)?.gameid;
-  if (!gameId) return false;
+  if (!gameId) return "missing_game_id";
   SteamClient.Apps.RunGame(gameId, "", -1, 100);
-  return true;
+  return "ok";
 }
 
 function terminateShortcut(appId: number) {
@@ -208,9 +226,35 @@ const notify = () => listeners.forEach((l) => l());
 const setPair = (p: PairState) => { pairState = p; notify(); };
 const setWake = (w: string) => { wakeState = w; notify(); };
 
+// One pairing at a time: taken synchronously, before the first await, so a double tap
+// can't send two requests (two PINs, two notifications on the PC).
+let pairingBusy = false;
+
 async function runPairing(): Promise<void> {
+  if (pairingBusy) return;
+  pairingBusy = true;
+  setPair({ pin: "", requestId: "", state: "requesting" });
+  let moonlightOpen: number | null = null;   // shortcut running "pair": close it on any exit
+  let hostApproved = false;
+  let next: "connect" | "" = "";
+  try {
+    next = await pairSteps((id) => { moonlightOpen = id; }, () => { hostApproved = true; });
+  } catch (e) {
+    console.error("DeckScreen pairing", e);
+    toast("DeckScreen", "Perdi a comunicação durante o pareamento (o plugin ou o PC não respondeu). Tente de novo.");
+    if (hostApproved) await call("unpair_host").catch(() => undefined);
+  } finally {
+    if (moonlightOpen !== null) terminateShortcut(moonlightOpen);
+    setPair(null);
+    pairingBusy = false;
+  }
+  if (next === "connect") await connect(true);
+}
+
+/** The pairing itself. Returns "connect" when everything finished; throws if a backend call fails. */
+async function pairSteps(onMoonlightOpen: (appId: number | null) => void, onApproved: () => void): Promise<"connect" | ""> {
   const r = await call<{ ok: boolean; pin: string; request_id: string; launch_options: string; moonlight_paired?: boolean; error?: string }>("pair_start");
-  if (!r.ok) { toast("DeckScreen", r.error || "Falha ao pedir pareamento"); return; }
+  if (!r.ok) { toast("DeckScreen", r.error || "Falha ao pedir pareamento"); return ""; }
   setPair({ pin: r.pin, requestId: r.request_id, state: "pending" });
   toast("Aceite no PC", `Confira o PIN ${r.pin} na notificação do PC e clique em Aceitar.`);
 
@@ -225,43 +269,48 @@ async function runPairing(): Promise<void> {
   }
   if (state !== "approved") {
     toast("DeckScreen", state === "denied" ? "O PC recusou o pareamento." : "Tempo esgotado. Tente parear de novo.");
-    setPair(null);
-    return;
+    return "";
   }
+  onApproved();
+
+  // Pairing did not finish: forget the key (here and on the PC) so "Parear" is offered again.
+  const abandon = async (msg: string) => {
+    toast("DeckScreen", msg);
+    await call("unpair_host");
+    return "" as const;
+  };
 
   // 2) Moonlight: pair only if it isn't already (re-pairing a known PC fails with "already paired")
-  let moonlightOk = !!r.moonlight_paired;
   const appId = await prepareShortcut();
-  if (!moonlightOk && appId) {
+  if (!appId) { await call("unpair_host"); return ""; }   // prepareShortcut already said why
+  if (!r.moonlight_paired) {
     toast("DeckScreen", "PC aceitou! Finalizando com o Moonlight…");
-    await launchShortcut(appId, r.launch_options);   // Moonlight: pair <ip> --pin XXXX
+    const launched = await launchShortcut(appId, r.launch_options);   // Moonlight: pair <ip> --pin XXXX
+    if (launched !== "ok") return abandon(LAUNCH_ERRORS[launched]);   // nothing opened: don't wait for a PIN
+    onMoonlightOpen(appId);
+    let sunshine = "waiting";
     const until = Date.now() + 100 * 1000;
-    while (Date.now() < until) {
+    while (Date.now() < until && sunshine === "waiting") {
       await sleep(1500);
       const st = await call<{ ok: boolean; state?: string; sunshine?: string }>("pair_status", r.request_id);
       setPair({ pin: r.pin, requestId: r.request_id, state: "approved", sunshine: st.sunshine });
-      if (st.sunshine && st.sunshine !== "waiting") { moonlightOk = st.sunshine === "ok"; break; }
+      if (st.sunshine) sunshine = st.sunshine;
     }
     await sleep(2000);
     terminateShortcut(appId);
+    onMoonlightOpen(null);
     await sleep(1500);
+    if (sunshine !== "ok") return abandon("O Moonlight não confirmou o PIN. Tente parear de novo.");
   }
-  setPair(null);
 
-  // 3) from now on the "DeckScreen" tile connects; and connect right away
-  if (appId) {
-    const opts = await call<string>("stream_launch_options");
-    if (opts) {
-      SteamClient.Apps.SetAppLaunchOptions(appId, opts);
-      await waitDetails(appId, (d) => d.strLaunchOptions === opts);
-    }
-  }
-  if (!moonlightOk) {
-    toast("DeckScreen", "O Moonlight não confirmou o PIN. Tente parear de novo.");
-    return;
+  // 3) from now on the "DeckScreen" tile connects: only say so once Steam confirms it
+  const opts = await call<string>("stream_launch_options");
+  if (!opts || !(await setLaunchOptions(appId, opts))) {
+    toast("DeckScreen", "Pareado, mas a Steam não confirmou as opções do atalho. Toque em Conectar para tentar de novo.");
+    return "";
   }
   toast("DeckScreen", "Pareado! Conectando…");
-  await connect(true);
+  return "connect";
 }
 
 async function wakeAndWait(): Promise<boolean> {
@@ -285,8 +334,9 @@ async function connect(_online: boolean): Promise<void> {
   const appId = await prepareShortcut();
   if (!appId) return;
   const opts = await call<string>("stream_launch_options");
-  if (await launchShortcut(appId, opts)) Navigation.CloseSideMenus();
-  else toast("DeckScreen", "Não consegui abrir o Moonlight.");
+  const launched = await launchShortcut(appId, opts);
+  if (launched === "ok") Navigation.CloseSideMenus();
+  else toast("DeckScreen", LAUNCH_ERRORS[launched]);   // menu stays open: the user can retry
 }
 
 // ------------------------------------------------------------------ UI helpers
@@ -467,8 +517,9 @@ function Content() {
         h(Row, null, h(Field, { label: host.name, description: host.ip })),
         pair
           ? h(Fragment, null,
-              h(Row, null, h("div", { style: { fontSize: "40px", fontWeight: "bold", textAlign: "center", letterSpacing: "8px" } }, pair.pin)),
-              h(Row, null, h(Note, null, pair.state === "approved"
+              pair.state === "requesting" && h(Row, null, h(Note, null, "Solicitando pareamento…")),
+              pair.pin && h(Row, null, h("div", { style: { fontSize: "40px", fontWeight: "bold", textAlign: "center", letterSpacing: "8px" } }, pair.pin)),
+              pair.state !== "requesting" && h(Row, null, h(Note, null, pair.state === "approved"
                 ? "PC aceitou. Finalizando o pareamento do Moonlight…"
                 : "No PC, clique em “Aceitar” na notificação (confira se o PIN é este). Sem notificação? Use o widget DeckScreen na bandeja ou rode: deckscreen-host accept")))
           : h(Btn, { label: "Parear com este PC", disabled: !!busy || moonlight === false, onClick: () => { runPairing().then(refresh); } }),

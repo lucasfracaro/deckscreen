@@ -79,8 +79,15 @@ const backend = {
   discover: () => [{ ip: "192.168.0.10", port: 47555, name: "cachyos-pc", capability: "virtual" }],
   add_host: (ip, port) => { be.hosts["cachyos-pc"] = { ip, port, name: "cachyos-pc", paired: false, mac: "", wired: null, capability: "virtual" }; be.active = "cachyos-pc"; return { ok: true, id: "cachyos-pc" }; },
   select_host: (id) => { be.active = id; return true; },
-  pair_start: () => ({ ok: true, pin: "1234", request_id: "r1", launch_options: "run com.moonlight_stream.Moonlight pair 192.168.0.10 --pin 1234", moonlight_paired: false }),
+  pair_start: async () => {
+    be.pairStarts = (be.pairStarts || 0) + 1;
+    if (be.pairStartDelay) await tick(be.pairStartDelay);
+    return { ok: true, pin: "1234", request_id: "r1", launch_options: "run com.moonlight_stream.Moonlight pair 192.168.0.10 --pin 1234", moonlight_paired: !!be.moonlightPaired };
+  },
+  unpair_host: () => { log.push("unpair"); be.hosts["cachyos-pc"].paired = false; return true; },
   pair_status: () => {
+    if (be.statusThrows) throw new Error("decky backend went away");
+    if (be.deny) return { ok: true, state: "denied" };
     be.polls++;
     const ok = be.polls >= 2;
     if (ok) Object.assign(be.hosts["cachyos-pc"], { paired: true, mac: "aa:bb:cc:dd:ee:ff", wired: true });
@@ -98,7 +105,7 @@ const backend = {
     }
     return { ok: true, data: be.hostSettings };
   },
-  stream_launch_options: () => "run com.moonlight_stream.Moonlight stream 192.168.0.10 DeckScreen --fps 60",
+  stream_launch_options: () => `run com.moonlight_stream.Moonlight stream ${be.streamIp || "192.168.0.10"} DeckScreen --fps 60`,
   host_stop: () => { log.push("host_stop"); return { ok: true }; },
   host_doctor: () => ({ ok: true, data: { checks: [{ label: "krfb", status: "ok", detail: "/usr/bin/krfb-virtualmonitor" }] } }),
   test_connection: () => ({ ok: true, tips: ["Rede ótima para streaming. 👍"], pc_wired: true,
@@ -118,14 +125,15 @@ window.__DECKY_SECRET_INTERNALS_DO_NOT_USE_OR_YOU_WILL_BE_FIRED_deckyLoaderAPIIn
 };
 
 // ---------- fake Steam client
+const steam = { ignoreOptions: false, noGameId: false };   // knobs for the failure scenarios
 const apps = new Map();
 const details = new Map();
 window.appStore = { m_mapApps: apps, GetAppOverviewByAppID: (id) => apps.get(id) ?? null };
 globalThis.SteamClient = {
   Apps: {
-    AddShortcut: async (name, exe) => { const id = 3000000001; apps.set(id, { display_name: "flatpak", gameid: "1234567", BIsShortcut: () => true }); details.set(id, { strDisplayName: "flatpak", strLaunchOptions: "" }); log.push(`add:${exe}`); return id; },
+    AddShortcut: async (name, exe) => { const id = 3000000001; apps.set(id, { display_name: "flatpak", get gameid() { return steam.noGameId ? undefined : "1234567"; }, BIsShortcut: () => true }); details.set(id, { strDisplayName: "flatpak", strLaunchOptions: "" }); log.push(`add:${exe}`); return id; },
     SetShortcutName: (id, n) => { apps.get(id).display_name = n; details.get(id).strDisplayName = n; },
-    SetAppLaunchOptions: (id, o) => { details.get(id).strLaunchOptions = o; log.push(`opts:${o}`); },
+    SetAppLaunchOptions: (id, o) => { if (steam.ignoreOptions) { log.push("opts-ignored"); return; } details.get(id).strLaunchOptions = o; log.push(`opts:${o}`); },
     RegisterForAppDetails: (id, cb) => { setTimeout(() => cb(details.get(id)), 5); return { unregister() {} }; },
     SetThirdPartyControllerConfiguration: (id, v) => log.push(`steaminput:${v}`),
     RunGame: (gid) => log.push(`run:${gid}`),
@@ -266,5 +274,84 @@ be.deckOffline = false;
 tree = await click("Ligar o PC e conectar");
 await tick(3500);
 assert.ok(log.includes("wake"), "wake-on-lan sent");
+
+// ---------- regression: launch only with confirmed options; recoverable, single pairing
+const count = (pred) => log.filter(pred).length;
+const runs = () => count((l) => l.startsWith("run:"));
+const toasts = () => log.filter((l) => l.startsWith("toast:"));
+await tick(4200);
+tree = await render();
+
+// Steam keeps the previous PC's options (switched from PC A .10 to PC B .11): never RunGame
+be.streamIp = "192.168.0.11";
+steam.ignoreOptions = true;
+let r0 = runs(), m0 = count((l) => l === "close-menu");
+tree = await click("Conectar");
+await tick(8000);
+assert.equal(runs(), r0, "no RunGame while Steam hasn't confirmed the launch options");
+assert.equal(count((l) => l === "close-menu"), m0, "menu stays open on a confirmation error");
+assert.ok(toasts().at(-1).includes("não confirmou as opções"), "confirmation error shown");
+steam.ignoreOptions = false;
+r0 = runs();
+tree = await click("Conectar");
+await tick(300);
+assert.equal(runs(), r0 + 1, "exactly one RunGame once Steam confirms the options");
+
+// back to an unpaired PC for the pairing scenarios
+be.hosts["cachyos-pc"].paired = false;
+await tick(4200);
+tree = await render();
+assert.ok(buttons(tree).some((b) => text(b).includes("Parear com este PC")), "pair button for the scenarios");
+
+// two taps before pair_start answers -> one request; PC refuses -> lock released, retry possible
+be.deny = true; be.pairStartDelay = 400;
+let starts = be.pairStarts;
+const pairBtn = buttons(tree).find((b) => text(b).includes("Parear com este PC"));
+pairBtn.props.onClick(); pairBtn.props.onClick();
+await tick(50);
+tree = await render();
+assert.ok(text({ kids: tree }).includes("Solicitando pareamento"), "requesting state shown right away");
+assert.ok(!buttons(tree).some((b) => text(b).includes("Parear com este PC")), "pair button gone while requesting");
+await tick(2500);
+assert.equal(be.pairStarts, starts + 1, "double tap sends a single pair_start");
+assert.ok(toasts().at(-1).includes("recusou"), "refusal explained");
+tree = await render();
+assert.ok(buttons(tree).some((b) => text(b).includes("Parear com este PC")), "retry available after refusal");
+be.deny = false; be.pairStartDelay = 0;
+
+// the backend call fails after the PIN is shown -> state cleared, retry without reloading
+be.statusThrows = true;
+tree = await click("Parear com este PC");
+await tick(2500);
+assert.ok(toasts().at(-1).includes("Perdi a comunicação"), "lost-communication message");
+tree = await render();
+assert.ok(!text({ kids: tree }).includes("1234"), "PIN no longer shown");
+assert.ok(buttons(tree).some((b) => text(b).includes("Parear com este PC")), "retry available after an exception");
+be.statusThrows = false;
+
+// PC accepts but Steam gives no gameId -> immediate error, no Sunshine wait, pairing undone
+be.polls = 0; steam.noGameId = true;
+let unpairs = count((l) => l === "unpair");
+tree = await click("Parear com este PC");
+await tick(4000);
+assert.ok(toasts().at(-1).includes("não deu o ID"), "launch failure reported as such, not as a PIN failure");
+const polls = count((l) => l === "call:pair_status");
+await tick(3200);
+assert.equal(count((l) => l === "call:pair_status"), polls, "no PIN polling after a launch failure");
+assert.equal(count((l) => l === "unpair"), unpairs + 1, "half-done pairing undone");
+tree = await render();
+assert.ok(buttons(tree).some((b) => text(b).includes("Parear com este PC")), "retry available after launch failure");
+steam.noGameId = false;
+
+// Moonlight already paired -> no PIN step, straight to confirmed streaming options
+be.polls = 0; be.moonlightPaired = true;
+const pairOpts = count((l) => l.startsWith("opts:run com.moonlight_stream.Moonlight pair"));
+r0 = runs();
+tree = await click("Parear com este PC");
+await tick(4500);
+assert.equal(count((l) => l.startsWith("opts:run com.moonlight_stream.Moonlight pair")), pairOpts, "Moonlight pair step skipped");
+assert.ok(toasts().includes("toast:Pareado! Conectando…"), "pairing finished");
+assert.equal(runs(), r0 + 1, "connected once, with the streaming options");
+
 console.log("frontend smoke test: OK (" + log.length + " events)");
 process.exit(0);

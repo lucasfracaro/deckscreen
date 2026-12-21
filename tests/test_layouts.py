@@ -76,6 +76,7 @@ class RenderTests(unittest.TestCase):
             layouts.render("x")
 
 
+@unittest.skipUnless(sys.platform.startswith("linux"), "Linux only: sysfs paths, symlinks, FIFOs")
 class InstallTests(unittest.TestCase):
     def test_install_into_steam_templates(self):
         with tempfile.TemporaryDirectory() as home:

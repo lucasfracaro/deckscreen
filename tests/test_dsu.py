@@ -69,6 +69,7 @@ class ConversionTests(unittest.TestCase):
         self.assertIsNone(dsu.parse_request(b"DSUS" + good[4:]))
 
 
+@unittest.skipUnless(sys.platform.startswith("linux"), "Linux only: sysfs paths, symlinks, FIFOs")
 class FindDeviceTests(unittest.TestCase):
     def test_picks_interface_2(self):
         with tempfile.TemporaryDirectory() as root:
@@ -84,6 +85,7 @@ class FindDeviceTests(unittest.TestCase):
             self.assertEqual(dsu.find_hidraw(os.path.join(root, "missing")), "")
 
 
+@unittest.skipUnless(sys.platform.startswith("linux"), "Linux only: sysfs paths, symlinks, FIFOs")
 class ServerTests(unittest.TestCase):
     def test_end_to_end(self):
         tmp = tempfile.mkdtemp()
