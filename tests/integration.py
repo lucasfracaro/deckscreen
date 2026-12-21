@@ -41,6 +41,15 @@ async def run():
     t = await p.test_connection()
     assert t["rtt"]["ok"], t
     assert (await p.host_stop())["ok"]
+    # pairing that didn't finish on the Deck: undo on both sides, keep the PC to retry
+    assert await p.unpair_host()
+    g = await p.get_settings()
+    assert g["host"] and not g["host"]["paired"], g
+    assert "Nenhum Deck pareado" in cli("devices").stdout
+    r = await p.pair_start()
+    assert r["ok"] and cli("accept").returncode == 0
+    await asyncio.sleep(0.3)
+    assert (await p.pair_status(r["request_id"]))["state"] == "approved"
     assert await p.forget_host()
     assert "Nenhum Deck pareado" in cli("devices").stdout
     print("integration: OK")

@@ -448,6 +448,23 @@ class Plugin:
         _save(s)
         return True
 
+    async def unpair_host(self, host_id: str = ""):
+        """Pairing didn't finish (Moonlight step failed): drop the key here and on the PC but keep
+        the PC in the list, so "Parear com este PC" is offered again."""
+        s = _load()
+        hid = host_id or s["active"]
+        h = s["hosts"].get(hid)
+        if not h:
+            return False
+        if h.get("key"):
+            await asyncio.to_thread(_http, "POST", h, "/api/unpair", {}, h["key"], s["device_id"])
+        s = _load()
+        h = s["hosts"].get(hid)
+        if h:
+            h.pop("key", None)
+            _save(s)
+        return True
+
     async def pair_start(self):
         s = _load()
         h = _active(s)
